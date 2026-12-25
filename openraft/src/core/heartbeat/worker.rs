@@ -11,6 +11,7 @@ use crate::core::notification::Notification;
 use crate::network::v2::RaftNetworkV2;
 use crate::network::RPCOption;
 use crate::raft::AppendEntriesRequest;
+use crate::raft::AppendEntriesResponse;
 use crate::type_config::alias::MpscUnboundedSenderOf;
 use crate::type_config::alias::OneshotReceiverOf;
 use crate::type_config::alias::WatchReceiverOf;
@@ -91,22 +92,28 @@ where
             let res = C::timeout(timeout, self.network.append_entries(payload, option)).await;
             tracing::debug!("{} sent a heartbeat: {}, result: {:?}", self, heartbeat, res);
 
-            match res {
-                Ok(Ok(_)) => {
-                    let res = self.tx_notification.send(Notification::HeartbeatProgress {
-                        session_id: heartbeat.session_id,
-                        sending_time: heartbeat.time,
-                        target: self.target,
-                    });
-
-                    if res.is_err() {
-                        tracing::error!("{} failed to send a heartbeat progress to RaftCore. quit", self);
-                        return;
-                    }
-                }
+            // A higher vote rejects this leader. Report it with the original
+            // sender vote so RaftCore can discard late replies from old terms.
+            let notification = match res {
+                Ok(Ok(AppendEntriesResponse::HigherVote(higher))) => Notification::HigherVote {
+                    target: self.target,
+                    higher,
+                    sender_vote: *heartbeat.session_id.vote_ref(),
+                },
+                Ok(Ok(_)) => Notification::HeartbeatProgress {
+                    session_id: heartbeat.session_id,
+                    sending_time: heartbeat.time,
+                    target: self.target,
+                },
                 _ => {
                     tracing::warn!("{} failed to send a heartbeat: {:?}", self, res);
+                    continue;
                 }
+            };
+
+            if self.tx_notification.send(notification).is_err() {
+                tracing::error!("{} failed to notify RaftCore. quit", self);
+                return;
             }
         }
     }
