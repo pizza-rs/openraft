@@ -6,6 +6,7 @@ use maplit::btreeset;
 use openraft::network::v2::RaftNetworkV2;
 use openraft::network::RPCOption;
 use openraft::network::RaftNetworkFactory;
+use openraft::raft::AppendEntriesRequest;
 use openraft::raft::VoteRequest;
 use openraft::CommittedLeaderId;
 use openraft::Config;
@@ -91,6 +92,44 @@ async fn append_sees_higher_vote() -> Result<()> {
         });
     }
 
+    Ok(())
+}
+
+/// An idle leader must learn about a newer vote from a heartbeat alone.
+#[tracing::instrument]
+#[test_harness::test(harness = ut_harness)]
+async fn heartbeat_sees_higher_vote() -> Result<()> {
+    let config = Config {
+        enable_heartbeat: false,
+        enable_elect: false,
+        ..Default::default()
+    };
+    let mut router = RaftRouter::new(Arc::new(config.validate()?));
+    router.new_cluster(btreeset! {0,1,2}, btreeset! {}).await?;
+    let leader = router.get_raft_handle(&0)?;
+    let follower = router.get_raft_handle(&1)?;
+
+    // Only node 1 has heard from the new leader. No client write or read
+    // should be needed for node 0 to discover the higher vote.
+    let higher = Vote::new_committed(10, 2);
+    let reply = follower
+        .append_entries(AppendEntriesRequest {
+            vote: higher,
+            prev_log_id: None,
+            entries: vec![],
+            leader_commit: None,
+        })
+        .await?;
+    assert!(reply.is_success());
+    leader.wait(timeout()).state(ServerState::Leader, "original leader").await?;
+    leader.trigger().heartbeat().await?;
+    leader
+        .wait(timeout())
+        .metrics(
+            |m| m.state == ServerState::Follower && m.vote == higher && m.last_quorum_acked.is_none(),
+            "heartbeat reports the new vote and ends the old leader's lease",
+        )
+        .await?;
     Ok(())
 }
 
